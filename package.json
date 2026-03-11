@@ -1,0 +1,28 @@
+{
+  "name": "bode",
+  "version": "1.0.0",
+  "description": "Bob 2.7 Coding Edition — KI-Coding-Assistent im Terminal",
+  "type": "module",
+  "bin": {
+    "bode": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsup src/cli.ts --format esm --outDir dist --clean",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js"
+  },
+  "keywords": ["ai", "coding", "bob", "cli", "assistant"],
+  "author": "Martin Fuchs",
+  "license": "MIT",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "chalk": "^5.4.0",
+    "ora": "^8.2.0"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "@types/node": "^22.0.0"
+  }
+}
