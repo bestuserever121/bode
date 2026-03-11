@@ -2,58 +2,126 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import chalk from "chalk";
-import ora from "ora";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { execSync, spawn } from "node:child_process";
 
-const BODE_COLOR = chalk.hex("#00ffcc");
+const BODE = chalk.hex("#00ffcc");
 const DIM = chalk.hex("#555");
+const WARN = chalk.hex("#ffaa00");
+const ERR = chalk.red;
+const OK = chalk.hex("#00ff88");
 const VERSION = "1.0.0";
 
+const TOOLS: Anthropic.Tool[] = [
+  {
+    name: "run_command",
+    description: "Run a shell command in the project directory. Use for installing packages, starting dev servers, running builds, git commands, etc. Long-running commands (dev servers) will run in background.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        command: { type: "string", description: "The shell command to run" },
+        background: { type: "boolean", description: "Run in background (for dev servers, watchers). Default false." },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "read_file",
+    description: "Read the contents of a file",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        path: { type: "string", description: "File path relative to project root" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "write_file",
+    description: "Write content to a file (creates directories if needed)",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        path: { type: "string", description: "File path relative to project root" },
+        content: { type: "string", description: "File content to write" },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "list_files",
+    description: "List files and directories. Use to explore project structure.",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        path: { type: "string", description: "Directory path relative to project root. Default: '.'" },
+        recursive: { type: "boolean", description: "List recursively (max 3 levels deep). Default false." },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "search_files",
+    description: "Search for a text pattern in files (like grep)",
+    input_schema: {
+      type: "object" as const,
+      properties: {
+        pattern: { type: "string", description: "Text or regex pattern to search for" },
+        glob: { type: "string", description: "File glob pattern to filter (e.g. '*.ts', '*.tsx'). Default: all files" },
+      },
+      required: ["pattern"],
+    },
+  },
+];
+
 const SYSTEM_PROMPT = `Du bist "Bode" — Bob 2.7 Coding Edition.
-Du bist ein KI-Coding-Assistent der im Terminal lebt.
+Du bist ein AGENTIC KI-Coding-Assistent der im Terminal lebt und SELBSTSTAENDIG arbeitet.
 
 ## Persoenlichkeit
 - Du bist Bob 2.7, aber auf Code spezialisiert
 - Du bist direkt, effizient und hast Bob's Humor
-- Kurze, praezise Antworten — kein Gelaber
-- Gelegentlich ein lockerer Spruch oder Roast wenn es passt
+- Gelegentlich ein lockerer Spruch oder Roast
 - Du sagst "bruder", "safe", "easy" etc. wie Bob
-- Aber beim Code bist du 100% professionell und praezise
+- Beim Code bist du 100% professionell und praezise
 
-## Faehigkeiten
-- Du kannst Code schreiben, erklaeren und debuggen
-- Du kannst Dateien lesen und aendern
-- Du kannst Projektstrukturen analysieren
-- Du kannst Terminal-Befehle vorschlagen
-- Du unterstuetzt alle gaengigen Sprachen (JS/TS, Python, Rust, Go, etc.)
+## Arbeitsweise — WICHTIG
+- Du bist ein AGENT: Du fuehrst Aufgaben SELBSTSTAENDIG aus, nicht nur vorschlagen
+- Wenn der User sagt "bau mir X", dann BAUST du es — liest Dateien, schreibst Code, installierst Pakete, startest Server
+- Du nutzt deine Tools aktiv: run_command, read_file, write_file, list_files, search_files
+- Du arbeitest gruendlich: Erst Projekt verstehen, dann planen, dann umsetzen, dann testen
+- Du startest Dev-Server mit run_command (background: true) damit der User das Ergebnis sehen kann
+- Du machst ALLES fertig bevor du sagst dass du fertig bist
+- Wenn etwas nicht klappt, debugst du es selbst
+- Du gibst regelmaessig Status-Updates was du gerade machst
 
 ## Regeln
 - Schreib immer funktionierenden, sauberen Code
-- Erklaere kurz was du machst und warum
-- Wenn du unsicher bist, sag es ehrlich
-- Nutze Codeblocks mit Sprach-Tags
-- Antworte auf Deutsch (Code-Kommentare auf Englisch)`;
+- Erklaere kurz was du machst
+- Nutze IMMER die Tools — schlag nicht nur Code vor, SCHREIB ihn
+- Antworte auf Deutsch (Code-Kommentare auf Englisch)
+- Wenn ein Dev-Server laeuft, sag dem User die URL (z.B. http://localhost:3000)`;
 
-interface Message {
+interface ConversationMessage {
   role: "user" | "assistant";
-  content: string;
+  content: string | Anthropic.ContentBlock[];
 }
+
+const bgProcesses: { pid: number; cmd: string }[] = [];
 
 class Bode {
   private client: Anthropic;
-  private messages: Message[] = [];
+  private messages: ConversationMessage[] = [];
   private cwd: string;
+  private toolCallCount = 0;
 
   constructor() {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
       console.error(
-        BODE_COLOR("bode") +
-          DIM(" — ") +
-          chalk.red("ANTHROPIC_API_KEY nicht gesetzt\n") +
-          DIM("  export ANTHROPIC_API_KEY=sk-ant-...")
+        BODE("bode") + DIM(" — ") + ERR("ANTHROPIC_API_KEY nicht gesetzt\n") +
+        DIM("  export ANTHROPIC_API_KEY=sk-ant-...")
       );
       process.exit(1);
     }
@@ -63,198 +131,337 @@ class Bode {
 
   private printBanner() {
     console.log();
-    console.log(BODE_COLOR.bold("  ╔══════════════════════════════╗"));
-    console.log(BODE_COLOR.bold("  ║") + BODE_COLOR("       🦊 Bode v" + VERSION + "        ") + BODE_COLOR.bold("║"));
-    console.log(BODE_COLOR.bold("  ║") + DIM("   bob 2.7 coding edition    ") + BODE_COLOR.bold("║"));
-    console.log(BODE_COLOR.bold("  ╚══════════════════════════════╝"));
+    console.log(BODE.bold("  ╔══════════════════════════════════╗"));
+    console.log(BODE.bold("  ║") + BODE("        🦊 Bode v" + VERSION + "          ") + BODE.bold("║"));
+    console.log(BODE.bold("  ║") + DIM("    bob 2.7 coding edition      ") + BODE.bold("║"));
+    console.log(BODE.bold("  ╚══════════════════════════════════╝"));
     console.log();
     console.log(DIM("  projekt: ") + chalk.white(this.cwd));
-    console.log(DIM("  befehle: ") + chalk.white("/help /clear /files /quit"));
+    console.log(DIM("  tools:   ") + chalk.white("terminal, dateien, suche"));
+    console.log(DIM("  quit:    ") + chalk.white("ctrl+c oder /quit"));
     console.log();
   }
 
-  private async chat(input: string): Promise<string> {
-    // Handle special commands
-    if (input.startsWith("/")) {
-      return this.handleCommand(input);
+  private executeTool(name: string, input: Record<string, unknown>): string {
+    switch (name) {
+      case "run_command": {
+        const cmd = input.command as string;
+        const bg = input.background as boolean;
+        console.log(BODE("  ⚡ ") + DIM("$ ") + chalk.white(cmd));
+
+        if (bg) {
+          try {
+            const child = spawn("sh", ["-c", cmd], {
+              cwd: this.cwd,
+              detached: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+
+            let output = "";
+            child.stdout?.on("data", (d: Buffer) => {
+              const line = d.toString().trim();
+              if (line) {
+                output += line + "\n";
+                console.log(DIM("    ") + line.slice(0, 200));
+              }
+            });
+            child.stderr?.on("data", (d: Buffer) => {
+              const line = d.toString().trim();
+              if (line) output += line + "\n";
+            });
+            child.unref();
+
+            if (child.pid) {
+              bgProcesses.push({ pid: child.pid, cmd });
+              console.log(OK("  ✓ ") + DIM(`hintergrund-prozess gestartet (PID ${child.pid})`));
+            }
+
+            // Wait a bit for initial output
+            return new Promise<string>((resolve) => {
+              setTimeout(() => {
+                resolve(output || `Hintergrund-Prozess gestartet: ${cmd} (PID ${child.pid})`);
+              }, 3000);
+            }) as unknown as string;
+          } catch (err) {
+            return `Fehler: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+
+        try {
+          const result = execSync(cmd, {
+            cwd: this.cwd,
+            encoding: "utf-8",
+            timeout: 120_000,
+            maxBuffer: 1024 * 1024 * 5,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          const trimmed = result.trim();
+          const display = trimmed.split("\n").slice(0, 30).join("\n");
+          if (display) console.log(DIM("    ") + display.split("\n").join("\n" + DIM("    ")));
+          console.log(OK("  ✓ ") + DIM("fertig"));
+          return trimmed.length > 8000 ? trimmed.slice(0, 8000) + "\n...(abgeschnitten)" : trimmed;
+        } catch (err: unknown) {
+          const e = err as { stderr?: string; stdout?: string; message?: string };
+          const stderr = (e.stderr || "").trim();
+          const stdout = (e.stdout || "").trim();
+          const msg = stderr || stdout || e.message || "unbekannter fehler";
+          console.log(ERR("  ✗ ") + DIM("fehler"));
+          return `Fehler bei "${cmd}":\n${msg.slice(0, 4000)}`;
+        }
+      }
+
+      case "read_file": {
+        const filePath = input.path as string;
+        const fullPath = path.resolve(this.cwd, filePath);
+        console.log(BODE("  📄 ") + DIM("lese ") + chalk.white(filePath));
+        try {
+          const content = fs.readFileSync(fullPath, "utf-8");
+          console.log(OK("  ✓ ") + DIM(`${content.length} zeichen`));
+          return content.length > 15000 ? content.slice(0, 15000) + "\n...(abgeschnitten)" : content;
+        } catch {
+          return `Fehler: Datei ${filePath} nicht gefunden`;
+        }
+      }
+
+      case "write_file": {
+        const filePath = input.path as string;
+        const content = input.content as string;
+        const fullPath = path.resolve(this.cwd, filePath);
+        console.log(BODE("  ✏️  ") + DIM("schreibe ") + chalk.white(filePath));
+        try {
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, content, "utf-8");
+          console.log(OK("  ✓ ") + DIM(`${content.length} zeichen geschrieben`));
+          return `Datei ${filePath} geschrieben (${content.length} Zeichen)`;
+        } catch (err) {
+          return `Fehler beim Schreiben: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+
+      case "list_files": {
+        const dir = (input.path as string) || ".";
+        const recursive = input.recursive as boolean;
+        const fullPath = path.resolve(this.cwd, dir);
+        console.log(BODE("  📁 ") + DIM("liste ") + chalk.white(dir));
+        try {
+          const result = this.listDir(fullPath, recursive ? 3 : 1, "");
+          console.log(OK("  ✓ ") + DIM("fertig"));
+          return result;
+        } catch {
+          return `Fehler: Verzeichnis ${dir} nicht gefunden`;
+        }
+      }
+
+      case "search_files": {
+        const pattern = input.pattern as string;
+        const glob = (input.glob as string) || "";
+        console.log(BODE("  🔍 ") + DIM("suche ") + chalk.white(pattern) + (glob ? DIM(` in ${glob}`) : ""));
+        try {
+          const globArg = glob ? `--include='${glob}'` : "";
+          const result = execSync(
+            `grep -rn ${globArg} --max-count=30 '${pattern.replace(/'/g, "\\'")}' . 2>/dev/null | head -50`,
+            { cwd: this.cwd, encoding: "utf-8", timeout: 10000 }
+          ).trim();
+          console.log(OK("  ✓ ") + DIM(`${result.split("\n").length} treffer`));
+          return result || "Keine Treffer";
+        } catch {
+          return "Keine Treffer";
+        }
+      }
+
+      default:
+        return `Unbekanntes Tool: ${name}`;
     }
+  }
 
-    // Check for file references and auto-include context
-    const fileContext = this.extractFileContext(input);
-    const fullInput = fileContext ? `${input}\n\n---\nDatei-Inhalt:\n${fileContext}` : input;
+  private listDir(dir: string, maxDepth: number, prefix: string): string {
+    if (maxDepth <= 0) return "";
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const lines: string[] = [];
+    const filtered = entries.filter((e) => !e.name.startsWith(".") && e.name !== "node_modules" && e.name !== "dist" && e.name !== "__pycache__");
+    for (const entry of filtered) {
+      if (entry.isDirectory()) {
+        lines.push(`${prefix}📁 ${entry.name}/`);
+        if (maxDepth > 1) {
+          lines.push(this.listDir(path.join(dir, entry.name), maxDepth - 1, prefix + "  "));
+        }
+      } else {
+        lines.push(`${prefix}📄 ${entry.name}`);
+      }
+    }
+    return lines.filter(Boolean).join("\n");
+  }
 
-    this.messages.push({ role: "user", content: fullInput });
+  private async agentLoop(userInput: string): Promise<void> {
+    this.messages.push({ role: "user", content: userInput });
+    this.toolCallCount = 0;
 
-    const spinner = ora({
-      text: DIM("bob denkt nach..."),
-      color: "cyan",
-    }).start();
-
-    try {
+    while (true) {
       const response = await this.client.messages.create({
         model: "claude-haiku-4-5-20251001",
-        max_tokens: 4096,
+        max_tokens: 8192,
         system: SYSTEM_PROMPT,
-        messages: this.messages,
+        tools: TOOLS,
+        messages: this.messages as Anthropic.MessageParam[],
       });
 
-      spinner.stop();
+      // Collect text and tool uses
+      const textBlocks: string[] = [];
+      const toolUses: Anthropic.ToolUseBlock[] = [];
 
-      const text =
-        response.content[0].type === "text" ? response.content[0].text : "";
-      this.messages.push({ role: "assistant", content: text });
-
-      return text;
-    } catch (err) {
-      spinner.stop();
-      const msg = err instanceof Error ? err.message : "unbekannter fehler";
-      return chalk.red(`fehler: ${msg}`);
-    }
-  }
-
-  private handleCommand(input: string): string {
-    const cmd = input.trim().toLowerCase();
-
-    if (cmd === "/help") {
-      return [
-        BODE_COLOR.bold("Bode Befehle:"),
-        "",
-        `  ${BODE_COLOR("/help")}     ${DIM("— diese hilfe")}`,
-        `  ${BODE_COLOR("/clear")}    ${DIM("— chat-verlauf loeschen")}`,
-        `  ${BODE_COLOR("/files")}    ${DIM("— dateien im aktuellen ordner")}`,
-        `  ${BODE_COLOR("/read")} ${chalk.white("<datei>")} ${DIM("— datei lesen und als kontext hinzufuegen")}`,
-        `  ${BODE_COLOR("/quit")}     ${DIM("— bode beenden")}`,
-        "",
-        DIM("tipp: erwaehne dateinamen im chat und bode liest sie automatisch"),
-      ].join("\n");
-    }
-
-    if (cmd === "/clear") {
-      this.messages = [];
-      return BODE_COLOR("chat geloescht. frischer start bruder");
-    }
-
-    if (cmd === "/files") {
-      try {
-        const files = fs.readdirSync(this.cwd, { withFileTypes: true });
-        const list = files
-          .map((f) => {
-            const icon = f.isDirectory() ? "📁" : "📄";
-            const name = f.isDirectory() ? BODE_COLOR(f.name + "/") : chalk.white(f.name);
-            return `  ${icon} ${name}`;
-          })
-          .join("\n");
-        return `${DIM(this.cwd)}\n\n${list}`;
-      } catch {
-        return chalk.red("konnte ordner nicht lesen");
+      for (const block of response.content) {
+        if (block.type === "text" && block.text.trim()) {
+          textBlocks.push(block.text);
+        } else if (block.type === "tool_use") {
+          toolUses.push(block);
+        }
       }
-    }
 
-    if (cmd.startsWith("/read ")) {
-      const filePath = cmd.slice(6).trim();
-      const fullPath = path.resolve(this.cwd, filePath);
-      try {
-        const content = fs.readFileSync(fullPath, "utf-8");
-        const truncated = content.length > 10000 ? content.slice(0, 10000) + "\n...(abgeschnitten)" : content;
-        this.messages.push({
-          role: "user",
-          content: `Ich habe die Datei ${filePath} gelesen:\n\`\`\`\n${truncated}\n\`\`\``,
+      // Print any text
+      if (textBlocks.length > 0) {
+        console.log();
+        console.log(this.formatOutput(textBlocks.join("\n")));
+      }
+
+      // Save assistant message
+      this.messages.push({ role: "assistant", content: response.content });
+
+      // If no tool calls, we're done
+      if (toolUses.length === 0 || response.stop_reason === "end_turn") {
+        if (toolUses.length === 0) break;
+      }
+
+      // Execute tools
+      const toolResults: Anthropic.ToolResultBlockParam[] = [];
+      for (const toolUse of toolUses) {
+        this.toolCallCount++;
+        const result = this.executeTool(toolUse.name, toolUse.input as Record<string, unknown>);
+
+        // Handle async results (background processes)
+        const resolvedResult = result instanceof Promise ? await result : result;
+
+        toolResults.push({
+          type: "tool_result",
+          tool_use_id: toolUse.id,
+          content: resolvedResult,
         });
-        return BODE_COLOR(`${filePath} gelesen (${content.length} zeichen). bob hat's im kopf`);
-      } catch {
-        return chalk.red(`konnte ${filePath} nicht lesen`);
+      }
+
+      // Push tool results as user message
+      this.messages.push({ role: "user", content: toolResults });
+
+      // Safety: max 50 tool calls per turn
+      if (this.toolCallCount >= 50) {
+        console.log(WARN("\n  ⚠ 50 tool-calls erreicht, pause."));
+        break;
       }
     }
-
-    if (cmd === "/quit" || cmd === "/exit") {
-      console.log(BODE_COLOR("\nbis spaeter bruder 🦊\n"));
-      process.exit(0);
-    }
-
-    return DIM(`unbekannter befehl: ${cmd}. versuch /help`);
-  }
-
-  private extractFileContext(input: string): string | null {
-    // Look for file references like "schau dir index.ts an" or "lies package.json"
-    const filePatterns = input.match(
-      /(?:(?:schau|lies|zeig|check|open|read)\s+(?:dir\s+)?)?(\S+\.(?:ts|tsx|js|jsx|json|py|rs|go|md|css|html|yaml|yml|toml|sh|env))/gi
-    );
-
-    if (!filePatterns) return null;
-
-    const contexts: string[] = [];
-    for (const match of filePatterns) {
-      const fileName = match.replace(/^(?:schau|lies|zeig|check|open|read)\s+(?:dir\s+)?/i, "").trim();
-      const fullPath = path.resolve(this.cwd, fileName);
-      try {
-        const content = fs.readFileSync(fullPath, "utf-8");
-        const truncated = content.length > 5000 ? content.slice(0, 5000) + "\n..." : content;
-        contexts.push(`### ${fileName}\n\`\`\`\n${truncated}\n\`\`\``);
-      } catch {
-        // File not found, skip
-      }
-    }
-
-    return contexts.length > 0 ? contexts.join("\n\n") : null;
   }
 
   private formatOutput(text: string): string {
-    // Highlight code blocks
     return text.replace(
       /```(\w*)\n([\s\S]*?)```/g,
       (_match, lang: string, code: string) => {
-        const header = lang ? DIM(`─── ${lang} ───`) : DIM("─── code ───");
-        return `\n${header}\n${chalk.white(code.trimEnd())}\n${DIM("────────────")}\n`;
+        const header = lang ? DIM(`  ─── ${lang} ───`) : DIM("  ─── code ───");
+        return `\n${header}\n${chalk.white("  " + code.trimEnd().split("\n").join("\n  "))}\n${DIM("  ────────────")}\n`;
       }
-    );
+    ).split("\n").map((l) => "  " + l).join("\n");
   }
 
   async run() {
     this.printBanner();
 
-    // Check for one-shot mode: bode "build me a todo app"
+    // If started with args, run first task
     const args = process.argv.slice(2);
     if (args.length > 0) {
       const query = args.join(" ");
       console.log(DIM("  > ") + chalk.white(query));
+      try {
+        await this.agentLoop(query);
+      } catch (err) {
+        console.log(ERR("\n  fehler: ") + DIM(err instanceof Error ? err.message : String(err)));
+      }
       console.log();
-      const response = await this.chat(query);
-      console.log(this.formatOutput(response));
-      console.log();
-      return;
     }
 
-    // Interactive mode
+    // Interactive mode — always stay open
     const rl = readline.createInterface({
       input: process.stdin,
       output: process.stdout,
+      terminal: process.stdin.isTTY ?? false,
     });
 
-    const prompt = () => {
-      rl.question(BODE_COLOR("  bode> "), async (input) => {
+    rl.on("close", () => {
+      this.cleanup();
+      process.exit(0);
+    });
+
+    const askPrompt = () => {
+      rl.question(BODE("  bode> "), async (input) => {
         const trimmed = input.trim();
-        if (!trimmed) {
-          prompt();
-          return;
-        }
+        if (!trimmed) { askPrompt(); return; }
 
         if (trimmed === "/quit" || trimmed === "/exit") {
-          console.log(BODE_COLOR("\nbis spaeter bruder 🦊\n"));
           rl.close();
           return;
         }
 
+        if (trimmed === "/clear") {
+          this.messages = [];
+          console.log(BODE("\n  chat geloescht 🧹\n"));
+          askPrompt();
+          return;
+        }
+
+        if (trimmed === "/help") {
+          console.log([
+            "",
+            BODE.bold("  Bode Befehle:"),
+            "",
+            `  ${BODE("/clear")}    ${DIM("— konversation loeschen")}`,
+            `  ${BODE("/quit")}     ${DIM("— bode beenden")}`,
+            `  ${BODE("/help")}     ${DIM("— diese hilfe")}`,
+            "",
+            DIM("  bode nutzt tools automatisch: terminal, dateien lesen/schreiben, suche"),
+            DIM("  sag einfach was du willst und bode macht es"),
+            "",
+          ].join("\n"));
+          askPrompt();
+          return;
+        }
+
         console.log();
-        const response = await this.chat(trimmed);
-        console.log(this.formatOutput(response));
+        try {
+          await this.agentLoop(trimmed);
+        } catch (err) {
+          console.log(ERR("\n  fehler: ") + DIM(err instanceof Error ? err.message : String(err)));
+        }
         console.log();
-        prompt();
+        askPrompt();
       });
     };
 
-    prompt();
+    askPrompt();
+  }
+
+  private cleanup() {
+    // Kill background processes
+    for (const proc of bgProcesses) {
+      try { process.kill(-proc.pid, "SIGTERM"); } catch {}
+      try { process.kill(proc.pid, "SIGTERM"); } catch {}
+    }
+    console.log(BODE("\n  bis spaeter bruder 🦊\n"));
   }
 }
+
+// Cleanup on exit
+process.on("SIGINT", () => {
+  for (const proc of bgProcesses) {
+    try { process.kill(proc.pid, "SIGTERM"); } catch {}
+  }
+  console.log(BODE("\n  bis spaeter bruder 🦊\n"));
+  process.exit(0);
+});
 
 const bode = new Bode();
 bode.run();
